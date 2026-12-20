@@ -48,11 +48,24 @@ def psql(sql, input_text=None, capture=False):
     )
 
 
+def memory_chars():
+    total = 0
+    for name in ("MEMORY.md", "USER.md"):
+        path = os.path.join(DATA_DIR, "memories", name)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                total += len(fh.read().strip())
+        except OSError:
+            pass
+    return total
+
+
 def ensure_table():
     psql(
-        "CREATE TABLE IF NOT EXISTS hermes_state_backup ("
-        "id integer PRIMARY KEY, archive bytea NOT NULL, "
-        "updated_at timestamptz NOT NULL DEFAULT now())"
+        "CREATE TABLE IF NOT EXISTS hermes_state_backups ("
+        "id bigserial PRIMARY KEY, archive bytea NOT NULL, "
+        "archive_bytes bigint NOT NULL, memory_chars integer NOT NULL DEFAULT 0, "
+        "created_at timestamptz NOT NULL DEFAULT now())"
     )
 
 
@@ -63,10 +76,19 @@ def restore():
     try:
         ensure_table()
         out = psql(
-            "SELECT encode(archive, 'base64') FROM hermes_state_backup WHERE id = 1",
+            "SELECT encode(archive, 'base64') FROM hermes_state_backups "
+            "ORDER BY id DESC LIMIT 1",
             capture=True,
         )
         b64 = "".join(out.stdout.split())
+        if not b64:
+            # Migrate the original single-row backup table, if present.
+            out = psql(
+                "SELECT encode(archive, 'base64') FROM hermes_state_backup "
+                "WHERE id = 1",
+                capture=True,
+            )
+            b64 = "".join(out.stdout.split())
         if not b64:
             log("no previous Hermes state backup found; fresh start")
             return
@@ -74,7 +96,10 @@ def restore():
         os.makedirs(DATA_DIR, exist_ok=True)
         with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
             tf.extractall(DATA_DIR, filter="data")
-        log(f"restored Hermes state from PostgreSQL ({len(raw)} bytes)")
+        log(
+            f"restored Hermes state from PostgreSQL ({len(raw)} bytes, "
+            f"memory_chars={memory_chars()})"
+        )
     except Exception as exc:  # keep booting even if restore fails
         log(f"restore failed, continuing with local state: {exc.__class__.__name__}")
 
@@ -95,12 +120,23 @@ def backup(reason):
     try:
         ensure_table()
         raw = make_archive()
+        chars = memory_chars()
+        # Never let an empty/fresh container replace a remembered state.
+        prev = psql(
+            "SELECT memory_chars FROM hermes_state_backups "
+            "ORDER BY id DESC LIMIT 1",
+            capture=True,
+        ).stdout.strip()
+        if chars == 0 and prev.isdigit() and int(prev) > 0:
+            log(f"backup skipped ({reason}): memory is empty but previous backup has memory")
+            return
         b64 = base64.b64encode(raw).decode()
         sql = (
-            "INSERT INTO hermes_state_backup (id, archive, updated_at) "
-            f"VALUES (1, decode('{b64}', 'base64'), now()) "
-            "ON CONFLICT (id) DO UPDATE SET archive = EXCLUDED.archive, "
-            "updated_at = now();"
+            "INSERT INTO hermes_state_backups "
+            "(archive, archive_bytes, memory_chars) "
+            f"VALUES (decode('{b64}', 'base64'), {len(raw)}, {chars});"
+            "DELETE FROM hermes_state_backups WHERE id NOT IN "
+            "(SELECT id FROM hermes_state_backups ORDER BY id DESC LIMIT 12);"
         )
         # Feed SQL via stdin so the archive is not exposed in argv.
         proc = subprocess.run(
@@ -112,7 +148,10 @@ def backup(reason):
         )
         if proc.returncode != 0:
             raise RuntimeError(proc.stderr.strip()[-500:])
-        log(f"backed up Hermes state to PostgreSQL ({len(raw)} bytes, {reason})")
+        log(
+            f"backed up Hermes state to PostgreSQL ({len(raw)} bytes, "
+            f"memory_chars={chars}, {reason})"
+        )
     except Exception as exc:
         log(f"backup failed ({reason}): {exc.__class__.__name__}")
 
@@ -135,6 +174,9 @@ def write_config():
                 f"  default: {model}\n"
                 f"  base_url: {base_url}\n"
                 "  key_env: AIPRIME_API_KEY\n"
+                "memory:\n"
+                "  memory_enabled: true\n"
+                "  user_profile_enabled: true\n"
             )
         log("wrote Hermes config.yaml for custom endpoint")
 
@@ -169,6 +211,35 @@ def write_config():
     log("wrote Hermes .env from environment variables")
 
 
+def seed_memory():
+    """Seed built-in memory once when both stores are empty."""
+    marker = os.path.join(DATA_DIR, ".maxlayer-memory-seeded")
+    if os.path.exists(marker) or memory_chars() > 0:
+        return
+    memories = os.path.join(DATA_DIR, "memories")
+    os.makedirs(memories, exist_ok=True)
+    with open(os.path.join(memories, "MEMORY.md"), "w", encoding="utf-8") as fh:
+        fh.write(
+            "Hermes runs on Maxlayer in Europe with Telegram as the chat platform; "
+            "state is backed up to the hermes-memory PostgreSQL database every 5 minutes.\n§\n"
+            "Use only the deepseek-v4.1-flash-1214 model through the custom "
+            "OpenAI-compatible endpoint; do not switch models unless the user asks.\n§\n"
+            "Do not restart or redeploy Hermes unless the user explicitly says to. "
+            "The web dashboard was checked and dropped; do not enable it unless asked.\n"
+        )
+    with open(os.path.join(memories, "USER.md"), "w", encoding="utf-8") as fh:
+        fh.write(
+            "The user speaks Persian; reply in Persian unless they switch language.\n§\n"
+            "The user enters usernames, passwords, API keys and tokens personally; "
+            "never ask for secrets in chat.\n§\n"
+            "The user prefers short, direct updates and decides quickly; "
+            "when they say to drop something, drop it immediately.\n"
+        )
+    with open(marker, "w", encoding="utf-8") as fh:
+        fh.write("seeded\n")
+    log(f"seeded Hermes built-in memory (memory_chars={memory_chars()})")
+
+
 def chown_data():
     try:
         entry = pwd.getpwnam("hermes")
@@ -189,6 +260,7 @@ def main():
     os.makedirs(DATA_DIR, exist_ok=True)
     restore()
     write_config()
+    seed_memory()
     entry = chown_data()
 
     env = dict(os.environ)
@@ -210,7 +282,7 @@ def main():
     signal.signal(signal.SIGINT, handle_signal)
 
     threading.Thread(target=sync_loop, daemon=True).start()
-    backup("startup")
+    # No startup backup: a fresh container must never overwrite remembered state.
 
     preexec = None
     if entry is not None and os.geteuid() == 0:
